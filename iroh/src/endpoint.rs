@@ -1145,7 +1145,8 @@ impl Endpoint {
     /// 仅支持已建立的单条拨号连接。每个对端独立维护版本，更新时递增
     /// `revision`。可以用相同版本和内容重试，不能用相同版本修改内容。
     /// 请使用会话专用的拨号端点。进入受管模式后，追加地址不能扩大自定义
-    /// 候选集，本地端点也会拒绝再次拨号到同一对端。新会话请使用新端点。
+    /// 候选集，本地端点也会拒绝与同一对端的其他连接，包括再次拨号和对端
+    /// 主动接入。新会话请使用新端点。
     ///
     /// 成功表示本地处理任务已经应用快照，不保证候选可达、远端已同步或
     /// 在途数据包已消失。调用超时后结果未知。严格停发仍需传输层配合。
@@ -1250,11 +1251,6 @@ impl Endpoint {
             return Err(e!(ConnectWithOptsError::LocallyRejected));
         }
 
-        // A session-dedicated endpoint with managed custom addrs never redials its remote.
-        if self.inner.has_managed_custom_addrs(&endpoint_id) {
-            return Err(e!(ConnectWithOptsError::LocallyRejected));
-        }
-
         // Connecting to ourselves is not supported.
         ensure!(endpoint_id != self.id(), ConnectWithOptsError::SelfConnect);
         ensure!(!alpn.is_empty(), ConnectWithOptsError::InvalidAlpn);
@@ -1272,7 +1268,15 @@ impl Endpoint {
             "connecting",
         );
 
-        let mapped_addr = self.inner.resolve_remote(endpoint_addr).await??;
+        let mapped_addr = match self.inner.resolve_remote(endpoint_addr).await? {
+            Ok(mapped_addr) => mapped_addr,
+            // A session-dedicated endpoint with managed custom addrs never redials its
+            // remote, and `RemoteMap::resolve_remote` refuses to resolve it.
+            Err(_) if self.inner.has_managed_custom_addrs(&endpoint_id) => {
+                return Err(e!(ConnectWithOptsError::LocallyRejected));
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         let transport_config = options
             .transport_config
@@ -2531,6 +2535,56 @@ mod tests {
         session.replace(1, [custom.clone()]).await?;
         let conflict = dialer.replace_custom_addrs(remote, 1, Default::default());
         assert_eq!(conflict.await, Err(ReplaceError::RevisionConflict));
+        session.close().await
+    }
+
+    /// A managed remote keeps its single dialed connection: redialing it is refused
+    /// locally, and its inbound connection is refused before it reaches the remote state,
+    /// so revocations on the dialed connection keep working.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn replace_custom_addrs_refuses_other_connections() -> Result {
+        let session = CustomSession::connect(true).await?;
+        let (dialer, server, custom) = (&session.dialer, &session.server, &session.custom);
+
+        // 1. Manage the remote.
+        session.replace(1, [custom.clone()]).await?;
+        session.selected_custom(custom).await?;
+
+        // 2. Redialing the remote is refused locally.
+        let redial = dialer.connect(server.addr(), TEST_ALPN).await;
+        assert_matches!(
+            redial,
+            Err(ConnectError::Connect {
+                source: ConnectWithOptsError::LocallyRejected { .. },
+                ..
+            })
+        );
+
+        // 3. The remote dials back.
+        let accept = tokio::spawn({
+            let dialer = dialer.clone();
+            async move { dialer.accept().await.expect("incoming").await }
+        });
+        let back = server.connect(dialer.addr(), TEST_ALPN).await;
+        let inbound = accept.await.anyerr()?;
+
+        // 4. Both ends see the inbound connection refused or closed.
+        if let Ok(inbound) = &inbound {
+            time::timeout(Duration::from_secs(5), inbound.closed())
+                .await
+                .std_context("inbound connection stays open")?;
+        }
+        if let Ok(back) = &back {
+            time::timeout(Duration::from_secs(5), back.closed())
+                .await
+                .std_context("dialed back connection stays open")?;
+        }
+
+        // 5. The dialed connection still takes a revocation and carries data.
+        session.replace(2, []).await?;
+        session.roundtrip(b"still connected").await?;
         session.close().await
     }
 

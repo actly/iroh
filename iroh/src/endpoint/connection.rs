@@ -343,6 +343,13 @@ fn conn_from_noq_conn(
         alpn = %String::from_utf8_lossy(&info.alpn),
     );
 
+    // A managed remote stays on the connection it was managed on: refuse any other
+    // connection before it reaches the remote state.
+    if ep.inner.has_managed_custom_addrs(&info.endpoint_id) {
+        conn.close(0u32.into(), b"remote has managed custom addrs");
+        return Err(e!(ConnectingError::LocallyRejected));
+    }
+
     // Register this connection with the socket.
     let fut = ep.inner.register_connection(info.endpoint_id, conn.clone());
 
