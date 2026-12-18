@@ -2464,6 +2464,76 @@ mod tests {
         session.close().await
     }
 
+    /// A granted custom addr whose open went nowhere is only probed again when the
+    /// caller appends it, without a new revision; appending can not widen the managed set,
+    /// and appending an addr with an open path leaves that path alone.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn replace_custom_addrs_reprobes_on_append() -> Result {
+        use super::ReplaceError;
+        use crate::test_utils::test_transport::to_custom_addr;
+
+        let session = CustomSession::connect(true).await?;
+        let (dialer, conn, remote, custom) = (
+            &session.dialer,
+            &session.conn,
+            session.remote,
+            &session.custom,
+        );
+        let custom_addr = TransportAddr::Custom(custom.clone());
+        let outsider = TransportAddr::Custom(to_custom_addr(SecretKey::generate().public()));
+        let attempts = async |addr: &TransportAddr| {
+            let queue = dialer.inner.test_open_queue(remote).await;
+            let attempts = queue.attempts.iter().find(|(a, _)| a == addr);
+            (attempts.map_or(0, |(_, n)| *n), queue)
+        };
+        let custom_paths = || {
+            conn.paths()
+                .iter()
+                .filter(|p| p.remote_addr() == &custom_addr)
+                .map(|p| p.id())
+                .collect::<Vec<_>>()
+        };
+
+        // 1. The open of the granted addr goes nowhere.
+        dialer.inner.test_lose_custom_opens(remote, 1).await;
+        session.replace(1, [custom.clone()]).await?;
+
+        // 2. Nothing probes it again on its own.
+        time::sleep(Duration::from_secs(1)).await;
+        let (count, queue) = attempts(&custom_addr).await;
+        assert_eq!((count, queue.pending.len(), queue.dequeued), (1, 0, 0));
+        assert!(custom_paths().is_empty());
+
+        // 3. Appending an addr outside the managed set neither caches nor opens it.
+        dialer
+            .add_remote_addrs(remote, [outsider.clone()].into())
+            .await;
+        assert_eq!(attempts(&outsider).await.0, 0);
+        let info = dialer.remote_info(remote).await.expect("remote info");
+        assert!(!info.addrs().any(|a| a.addr() == &outsider));
+
+        // 4. Appending the granted addr probes it again and it opens.
+        dialer
+            .add_remote_addrs(remote, [custom_addr.clone()].into())
+            .await;
+        let path = session.selected_custom(custom).await?;
+        let (count, queue) = attempts(&custom_addr).await;
+        assert_eq!(count, 2 + queue.dequeued, "retries: {}", queue.dequeued);
+
+        // 5. Appending it again keeps the open path, and the revision is unchanged.
+        dialer
+            .add_remote_addrs(remote, [custom_addr.clone()].into())
+            .await;
+        assert_eq!(session.selected_custom(custom).await?, path);
+        assert_eq!(custom_paths(), [path]);
+        session.replace(1, [custom.clone()]).await?;
+        let conflict = dialer.replace_custom_addrs(remote, 1, Default::default());
+        assert_eq!(conflict.await, Err(ReplaceError::RevisionConflict));
+        session.close().await
+    }
+
     /// Replacing the custom addrs of one remote leaves another remote of the same
     /// endpoint alone: its custom path stays selected, its candidate stays cached, its
     /// connection keeps carrying data, and it can still be dialed again.

@@ -1326,6 +1326,18 @@ impl EndpointInner {
             .expect("remote actor alive");
     }
 
+    /// Test hook: counts the next `count` custom path opens to `remote`, then drops them
+    /// as if the path never validated.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    pub(crate) async fn test_lose_custom_opens(&self, remote: EndpointId, count: usize) {
+        self.remote_actors
+            .get(&remote)
+            .expect("remote actor running")
+            .send(RemoteStateMessage::TestLoseOpens(count))
+            .await
+            .expect("remote actor alive");
+    }
+
     /// Test hook: reports the path open retry queue of `remote`.
     #[cfg(all(test, feature = "unstable-custom-transports"))]
     pub(crate) async fn test_open_queue(&self, remote: EndpointId) -> remote_map::QueueSnapshot {

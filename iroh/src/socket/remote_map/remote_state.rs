@@ -209,9 +209,12 @@ struct State {
 struct TestQueue {
     /// Number of upcoming custom path opens to fail with `RemoteCidsExhausted`.
     inject: usize,
+    /// Number of upcoming custom path opens to count and then drop without a trace.
+    lost: usize,
     /// Number of queued paths taken out of the queue by the retry timer.
     dequeued: usize,
-    /// Number of real custom path opens, by remote addr.
+    /// Number of custom path opens past the injected failures, lost ones included, by
+    /// remote addr.
     attempts: FxHashMap<transports::Addr, usize>,
 }
 
@@ -502,6 +505,10 @@ impl RemoteStateActor {
             #[cfg(all(test, feature = "unstable-custom-transports"))]
             RemoteStateMessage::TestInjectCidsExhausted(count) => {
                 self.state.test_queue.inject = count;
+            }
+            #[cfg(all(test, feature = "unstable-custom-transports"))]
+            RemoteStateMessage::TestLoseOpens(count) => {
+                self.state.test_queue.lost = count;
             }
             #[cfg(all(test, feature = "unstable-custom-transports"))]
             RemoteStateMessage::TestQueueSnapshot(tx) => {
@@ -1432,6 +1439,11 @@ impl State {
                 .attempts
                 .entry(open_4tuple.remote())
                 .or_default() += 1;
+            if self.test_queue.lost > 0 {
+                // Lose the open like a path that never validates, which nothing retries.
+                self.test_queue.lost -= 1;
+                return;
+            }
         }
         let fut = conn.open_path_ensure(mapped_4tuple, path_status);
         match fut.path_id() {
@@ -1642,6 +1654,9 @@ pub(crate) enum RemoteStateMessage {
     /// Test hook: fail the next `count` custom path opens with `RemoteCidsExhausted`.
     #[cfg(all(test, feature = "unstable-custom-transports"))]
     TestInjectCidsExhausted(usize),
+    /// Test hook: count the next custom path opens, then drop them.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    TestLoseOpens(usize),
     /// Test hook: report the path open retry queue.
     #[cfg(all(test, feature = "unstable-custom-transports"))]
     TestQueueSnapshot(oneshot::Sender<QueueSnapshot>),
