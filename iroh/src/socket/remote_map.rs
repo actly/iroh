@@ -3,20 +3,23 @@ use std::{
     future::poll_fn,
     hash::Hash,
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker, ready},
 };
 
 use iroh_base::{CustomAddr, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use n0_future::task::JoinSet;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tracing::{Span, error, trace};
+use tracing::{Span, debug, error, trace};
 
 pub(crate) use self::remote_state::PathStateReceiver;
 use self::remote_state::RemoteStateActor;
 pub(super) use self::remote_state::RemoteStateMessage;
+#[cfg(all(test, feature = "unstable-custom-transports"))]
+pub(crate) use self::remote_state::{HeldRelease, QueueSnapshot};
 pub use self::remote_state::{
     Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream, RemoteInfo,
     TransportAddrInfo, TransportAddrUsage,
@@ -37,6 +40,8 @@ use super::{
     },
     transports,
 };
+#[cfg(feature = "unstable-custom-transports")]
+use crate::endpoint::ReplaceError;
 use crate::{
     address_lookup::{self, AddressLookupFailed},
     endpoint::LocalTransportAddr,
@@ -69,6 +74,57 @@ pub(crate) struct RemoteMap {
 
     /// The state kept for spawning new actors and cleaning them up.
     tasks: Tasks,
+
+    /// Remotes whose custom addrs are managed through `replace_custom_addrs`.
+    managed: ManagedRemotes,
+}
+
+/// The custom addr snapshots applied through `replace_custom_addrs`, by remote.
+///
+/// This lives as long as the local endpoint, so a remote stays managed and keeps
+/// rejecting redials when its [`RemoteStateActor`] idles out and is restarted.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ManagedRemotes(Arc<Mutex<FxHashMap<EndpointId, ManagedCustom>>>);
+
+/// The last custom addr snapshot applied for a managed remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManagedCustom {
+    pub(crate) revision: u64,
+    pub(crate) addrs: BTreeSet<CustomAddr>,
+}
+
+impl ManagedRemotes {
+    /// Returns `true` if the custom addrs of `remote` are managed.
+    pub(crate) fn contains(&self, remote: &EndpointId) -> bool {
+        self.0.lock().expect("poisoned").contains_key(remote)
+    }
+
+    fn get(&self, remote: &EndpointId) -> Option<ManagedCustom> {
+        self.0.lock().expect("poisoned").get(remote).cloned()
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    fn set(&self, remote: EndpointId, snapshot: ManagedCustom) {
+        self.0.lock().expect("poisoned").insert(remote, snapshot);
+    }
+}
+
+/// Checks a replacement request against the last applied snapshot.
+///
+/// Returns `Ok(true)` for a retry of the applied snapshot, which needs no further
+/// action, and `Ok(false)` for a newer revision that must be applied.
+#[cfg(feature = "unstable-custom-transports")]
+fn check_revision(
+    applied: Option<&ManagedCustom>,
+    revision: u64,
+    addrs: &BTreeSet<CustomAddr>,
+) -> Result<bool, ReplaceError> {
+    match applied {
+        Some(applied) if revision < applied.revision => Err(ReplaceError::StaleRevision),
+        Some(applied) if revision == applied.revision && &applied.addrs == addrs => Ok(true),
+        Some(applied) if revision == applied.revision => Err(ReplaceError::RevisionConflict),
+        _ => Ok(false),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -222,6 +278,7 @@ impl RemoteMap {
                 path_selector,
                 span,
             },
+            managed: Default::default(),
         }
     }
 
@@ -289,9 +346,12 @@ impl RemoteMap {
         } else {
             // The remote actor got messages while it was closing, so we're restarting
             trace!(%remote_id, "restarting terminated RemoteStateActor: messages received during shutdown");
-            let sender =
-                self.tasks
-                    .start_remote_state_actor(remote_id, leftover_msgs, &self.mapped_addrs);
+            let sender = self.tasks.start_remote_state_actor(
+                remote_id,
+                leftover_msgs,
+                &self.mapped_addrs,
+                &self.managed,
+            );
             // We don't have to be careful about guards - only one thread is modifying this hashmap at a time.
             self.senders.insert(remote_id, sender);
             false
@@ -314,8 +374,59 @@ impl RemoteMap {
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
         let EndpointAddr { id, addrs } = addr;
+        if self.managed.contains(&id) {
+            // A managed remote belongs to the session on its existing connection.
+            debug!(remote = %id.fmt_short(), "rejecting dial to remote with managed custom addrs");
+            tx.send(Err(n0_error::e!(AddressLookupFailed::NoResults {
+                errors: Vec::new()
+            })))
+            .ok();
+            return;
+        }
         self.send_to_actor(id, RemoteStateMessage::ResolveRemote(addrs, tx))
             .await
+    }
+
+    /// Replaces the managed custom addrs of `remote` and replies on `tx` once applied.
+    ///
+    /// Answers without starting an actor if none is running, since a remote without an
+    /// actor has no connection to apply the snapshot to.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub(super) async fn replace_custom_addrs(
+        &mut self,
+        remote: EndpointId,
+        revision: u64,
+        addrs: BTreeSet<CustomAddr>,
+        tx: oneshot::Sender<Result<(), ReplaceError>>,
+    ) {
+        let running = self
+            .senders
+            .read_only()
+            .get(&remote)
+            .is_some_and(|sender| !sender.is_closed());
+        if !running {
+            let reply = match check_revision(self.managed.get(&remote).as_ref(), revision, &addrs) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(ReplaceError::NoConnection),
+                Err(err) => Err(err),
+            };
+            tx.send(reply).ok();
+            return;
+        }
+        self.send_to_actor(
+            remote,
+            RemoteStateMessage::ReplaceCustomAddrs {
+                revision,
+                addrs,
+                tx,
+            },
+        )
+        .await
+    }
+
+    /// Returns a handle to the remotes whose custom addrs are managed.
+    pub(super) fn managed(&self) -> ManagedRemotes {
+        self.managed.clone()
     }
 
     /// Presents `addrs` as additional reachability for `remote_id`: any custom-transport
@@ -346,8 +457,12 @@ impl RemoteMap {
     /// join and then restart the sender.
     async fn send_to_actor(&mut self, remote_id: EndpointId, message: RemoteStateMessage) {
         let sender = self.senders.get_or_insert_with(remote_id, || {
-            self.tasks
-                .start_remote_state_actor(remote_id, vec![], &self.mapped_addrs)
+            self.tasks.start_remote_state_actor(
+                remote_id,
+                vec![],
+                &self.mapped_addrs,
+                &self.managed,
+            )
         });
 
         if let Err(mpsc::error::SendError(message)) = sender.send(message).await {
@@ -384,6 +499,7 @@ impl Tasks {
         eid: EndpointId,
         initial_msgs: Vec<RemoteStateMessage>,
         mapped_addrs: &MappedAddrs,
+        managed: &ManagedRemotes,
     ) -> mpsc::Sender<RemoteStateMessage> {
         // Ensure there is a RemoteMappedAddr for this EndpointId.
         mapped_addrs.endpoint_addrs.get(&eid);
@@ -394,6 +510,7 @@ impl Tasks {
             self.metrics.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),
+            managed.clone(),
         )
         .start(
             initial_msgs,
@@ -610,6 +727,111 @@ mod tests {
         );
         let guards = (watchable, shutdown_token.clone().drop_guard());
         (remote_map, shutdown_token, guards)
+    }
+
+    /// Returns the addrs cached by the actor of `eid`, starting it if needed.
+    #[cfg(feature = "unstable-custom-transports")]
+    async fn cached_addrs(remote_map: &mut RemoteMap, eid: EndpointId) -> Vec<TransportAddr> {
+        let (tx, rx) = oneshot::channel();
+        remote_map
+            .send_to_actor(eid, RemoteStateMessage::RemoteInfo(tx))
+            .await;
+        let info = rx.await.expect("remote info");
+        info.addrs().map(|info| info.addr().clone()).collect()
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    async fn replace(
+        remote_map: &mut RemoteMap,
+        eid: EndpointId,
+        revision: u64,
+        addrs: impl IntoIterator<Item = CustomAddr>,
+    ) -> Result<(), ReplaceError> {
+        let (tx, rx) = oneshot::channel();
+        remote_map
+            .replace_custom_addrs(eid, revision, addrs.into_iter().collect(), tx)
+            .await;
+        rx.await.expect("replace reply")
+    }
+
+    /// A managed remote keeps its restriction when its actor idles out and restarts.
+    ///
+    /// Applying a snapshot needs a live connection, so this starts from the table state a
+    /// successful `replace_custom_addrs` leaves behind. Replacing, closing and redialing
+    /// end to end is covered by the 1.1 replacement regressions.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[traced_test]
+    async fn managed_remote_survives_actor_restart() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let eid = SecretKey::from_bytes(&[0u8; 32]).public();
+        let granted = CustomAddr::from_parts(0x5954, &[1]);
+        let revoked = CustomAddr::from_parts(0x5954, &[2]);
+        let both = || {
+            BTreeSet::from([
+                TransportAddr::Custom(granted.clone()),
+                TransportAddr::Custom(revoked.clone()),
+            ])
+        };
+        remote_map.managed.set(
+            eid,
+            ManagedCustom {
+                revision: 3,
+                addrs: [granted.clone()].into(),
+            },
+        );
+
+        // 1. The first actor loads the restriction: appending can not widen it.
+        remote_map.probe_custom_addrs(eid, both()).await;
+        assert_eq!(
+            cached_addrs(&mut remote_map, eid).await,
+            [TransportAddr::Custom(granted.clone())]
+        );
+
+        // 2. Without connections the actor idles out after 60 seconds.
+        tokio::time::sleep(Duration::from_secs(65)).await;
+        tokio::time::resume();
+        let joined = tokio::time::timeout(Duration::from_secs(1), remote_map.cleanup())
+            .await
+            .expect("actor must have idled out");
+        assert_eq!(joined, eid);
+        assert!(remote_map.senders().get(&eid).is_none());
+
+        // 3. Redialing stays rejected and starts no actor, so no addr gets probed.
+        let (tx, rx) = oneshot::channel();
+        let dial = EndpointAddr::from_parts(eid, both());
+        remote_map.resolve_remote(dial, tx).await;
+        assert!(rx.await.expect("resolve reply").is_err());
+        assert!(remote_map.senders().get(&eid).is_none());
+
+        // 4. Revisions are still checked without an actor.
+        let r = &mut remote_map;
+        assert_eq!(replace(r, eid, 3, [granted.clone()]).await, Ok(()));
+        assert_eq!(
+            replace(r, eid, 2, []).await,
+            Err(ReplaceError::StaleRevision)
+        );
+        assert_eq!(
+            replace(r, eid, 3, []).await,
+            Err(ReplaceError::RevisionConflict)
+        );
+        assert_eq!(
+            replace(r, eid, 4, []).await,
+            Err(ReplaceError::NoConnection)
+        );
+        assert!(r.senders().get(&eid).is_none());
+
+        // 5. A restarted actor picks the restriction back up.
+        r.probe_custom_addrs(eid, both()).await;
+        assert_eq!(
+            cached_addrs(r, eid).await,
+            [TransportAddr::Custom(granted.clone())]
+        );
+        assert_eq!(
+            replace(r, eid, 4, []).await,
+            Err(ReplaceError::NoConnection)
+        );
+        assert_eq!(replace(r, eid, 3, [granted]).await, Ok(()));
     }
 
     /// Regression test: No new RemoteStateActors may be started before

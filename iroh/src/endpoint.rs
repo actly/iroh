@@ -921,6 +921,32 @@ pub enum EndpointError {
     Closed,
 }
 
+/// 自定义传输候选集替换失败的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[non_exhaustive]
+pub enum ReplaceError {
+    /// 本地端点关闭或处理任务退出，可能未收到已执行操作的回执。
+    #[display("端点或处理任务已关闭")]
+    Closed,
+    /// 没有活动连接，不预存新候选。
+    #[display("没有活动连接")]
+    NoConnection,
+    /// 当前连接组合或后备路径不支持在线替换。
+    #[display("当前连接或路径不支持在线替换")]
+    Unsupported,
+    /// 请求的版本低于已处理版本。
+    #[display("候选版本过旧")]
+    StaleRevision,
+    /// 相同版本对应了不同的候选集。
+    #[display("同一版本的候选集不一致")]
+    RevisionConflict,
+    /// 路径关闭失败，调用方不能假设旧授权仍然有效。
+    #[display("无法关闭撤回的路径")]
+    PathCloseFailed,
+}
+
+impl std::error::Error for ReplaceError {}
+
 /// Controls an iroh endpoint, establishing connections with other endpoints.
 ///
 /// This is the main API interface to create connections to, and accept connections from
@@ -1114,6 +1140,30 @@ impl Endpoint {
         self.inner.probe_custom_addrs(remote, addrs).await;
     }
 
+    /// 替换本端点到指定对端的完整自定义传输候选集，传入空集表示全部撤回。
+    ///
+    /// 仅支持已建立的单条拨号连接。每个对端独立维护版本，更新时递增
+    /// `revision`。可以用相同版本和内容重试，不能用相同版本修改内容。
+    /// 请使用会话专用的拨号端点。进入受管模式后，追加地址不能扩大自定义
+    /// 候选集，本地端点也会拒绝再次拨号到同一对端。新会话请使用新端点。
+    ///
+    /// 成功表示本地处理任务已经应用快照，不保证候选可达、远端已同步或
+    /// 在途数据包已消失。调用超时后结果未知。严格停发仍需传输层配合。
+    #[cfg(feature = "unstable-custom-transports")]
+    pub async fn replace_custom_addrs(
+        &self,
+        remote: EndpointId,
+        revision: u64,
+        addrs: BTreeSet<iroh_base::CustomAddr>,
+    ) -> Result<(), ReplaceError> {
+        if self.is_closed() {
+            return Err(ReplaceError::Closed);
+        }
+        self.inner
+            .replace_custom_addrs(remote, revision, addrs)
+            .await
+    }
+
     // # Methods for establishing connectivity.
 
     /// Connects to a remote [`Endpoint`].
@@ -1197,6 +1247,11 @@ impl Endpoint {
         if let BeforeConnectOutcome::Reject =
             self.inner.hooks.before_connect(&endpoint_addr, alpn).await
         {
+            return Err(e!(ConnectWithOptsError::LocallyRejected));
+        }
+
+        // A session-dedicated endpoint with managed custom addrs never redials its remote.
+        if self.inner.has_managed_custom_addrs(&endpoint_id) {
             return Err(e!(ConnectWithOptsError::LocallyRejected));
         }
 
@@ -2205,7 +2260,407 @@ mod tests {
         },
     };
 
+    #[cfg(feature = "unstable-custom-transports")]
+    use crate::test_utils::test_transport;
+
     const TEST_ALPN: &[u8] = b"n0/iroh/test";
+
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    async fn replace_custom_addrs_requires_live_connection() {
+        use super::ReplaceError;
+
+        let ep = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let remote = SecretKey::generate().public();
+        let addr = iroh_base::CustomAddr::from_parts(0x5954, &[1]);
+        assert_eq!(
+            ep.replace_custom_addrs(remote, 1, [addr].into()).await,
+            Err(ReplaceError::NoConnection)
+        );
+        assert!(ep.remote_info(remote).await.is_none());
+        ep.close().await;
+        assert_eq!(
+            ep.replace_custom_addrs(remote, 2, Default::default()).await,
+            Err(ReplaceError::Closed)
+        );
+    }
+
+    /// A dialer and server on an in-memory custom transport.
+    ///
+    /// With IP they connect over IP only, and custom addrs come from the snapshots of each
+    /// test. Without IP they connect over the custom addr, which is then the only path.
+    /// Both prefer the custom transport, so its selection shows when a custom path works.
+    #[cfg(feature = "unstable-custom-transports")]
+    struct CustomSession {
+        dialer: Endpoint,
+        server: Endpoint,
+        conn: Connection,
+        server_conn: Connection,
+        remote: EndpointId,
+        custom: iroh_base::CustomAddr,
+    }
+
+    /// Binds an endpoint on `network` that prefers the test transport over IP.
+    #[cfg(feature = "unstable-custom-transports")]
+    async fn bind_custom(network: &test_transport::TestNetwork, with_ip: bool) -> Result<Endpoint> {
+        use crate::{
+            endpoint::transports::AddrKind,
+            socket::biased_rtt_path_selector::{BiasedRttPathSelector, TransportBias},
+        };
+
+        let secret_key = SecretKey::generate();
+        let transport = network.create_transport(secret_key.public())?;
+        let selector = BiasedRttPathSelector::default().with_bias(
+            AddrKind::Custom(test_transport::TEST_TRANSPORT_ID),
+            TransportBias::primary().with_rtt_advantage(Duration::from_secs(10)),
+        );
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .secret_key(secret_key)
+            .relay_mode(RelayMode::Disabled)
+            .add_custom_transport(transport)
+            .path_selector(Arc::new(selector))
+            .alpns(vec![TEST_ALPN.to_vec()]);
+        if !with_ip {
+            builder = builder.clear_ip_transports();
+        }
+        Ok(builder.bind().await?)
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    impl CustomSession {
+        async fn connect(with_ip: bool) -> Result<Self> {
+            let network = test_transport::TestNetwork::new();
+            let dialer = bind_custom(&network, with_ip).await?;
+            Self::connect_to(&network, dialer, with_ip).await
+        }
+
+        /// Binds a server on `network` and dials it from `dialer`, over IP only if
+        /// `with_ip`, else over its custom addr.
+        async fn connect_to(
+            network: &test_transport::TestNetwork,
+            dialer: Endpoint,
+            with_ip: bool,
+        ) -> Result<Self> {
+            let server = bind_custom(network, with_ip).await?;
+            let remote = server.id();
+            let custom = test_transport::to_custom_addr(remote);
+
+            let accept = tokio::spawn({
+                let server = server.clone();
+                async move { n0_error::Ok(server.accept().await.expect("incoming").await?) }
+            });
+            let dial = match with_ip {
+                true => EndpointAddr::from_parts(
+                    remote,
+                    server.addr().addrs.into_iter().filter(|addr| addr.is_ip()),
+                ),
+                false => EndpointAddr::from_parts(remote, [TransportAddr::Custom(custom.clone())]),
+            };
+            let conn = dialer.connect(dial, TEST_ALPN).await?;
+            let server_conn = accept.await.anyerr()??;
+            Ok(Self {
+                dialer,
+                server,
+                conn,
+                server_conn,
+                remote,
+                custom,
+            })
+        }
+
+        async fn replace(
+            &self,
+            revision: u64,
+            addrs: impl IntoIterator<Item = iroh_base::CustomAddr>,
+        ) -> Result {
+            self.dialer
+                .replace_custom_addrs(self.remote, revision, addrs.into_iter().collect())
+                .await
+                .anyerr()
+        }
+
+        /// Waits until the connection selects a custom path to `addr`, returning its ID.
+        async fn selected_custom(&self, addr: &iroh_base::CustomAddr) -> Result<noq::PathId> {
+            let addr = TransportAddr::Custom(addr.clone());
+            time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let selected = self.conn.paths().iter().find_map(|path| {
+                        (path.is_selected() && path.remote_addr() == &addr).then(|| path.id())
+                    });
+                    if let Some(id) = selected {
+                        break id;
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .anyerr()
+        }
+
+        /// Sends `msg` on a new stream and checks the server receives it.
+        async fn roundtrip(&self, msg: &[u8]) -> Result {
+            let mut send = self.conn.open_uni().await.anyerr()?;
+            send.write_all(msg).await.anyerr()?;
+            send.finish().anyerr()?;
+            let mut recv = self.server_conn.accept_uni().await.anyerr()?;
+            let received = time::timeout(Duration::from_secs(5), recv.read_to_end(100))
+                .await
+                .anyerr()?
+                .anyerr()?;
+            assert_eq!(received, msg);
+            Ok(())
+        }
+
+        async fn close(self) -> Result {
+            self.conn.close(0u32.into(), b"done");
+            self.server_conn.closed().await;
+            self.dialer.close().await;
+            self.server.close().await;
+            Ok(())
+        }
+    }
+
+    /// Revoking the custom addr of the only path is refused before any change, managed or
+    /// not, and leaves the connection, its path and the cached candidate untouched.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn replace_custom_addrs_refuses_to_revoke_last_path() -> Result {
+        use super::ReplaceError;
+
+        let session = CustomSession::connect(false).await?;
+        let (dialer, conn, remote, custom) = (
+            &session.dialer,
+            &session.conn,
+            session.remote,
+            &session.custom,
+        );
+        let custom_addr = TransportAddr::Custom(custom.clone());
+        let only_path = session.selected_custom(custom).await?;
+        let check_unchanged = async || -> Result {
+            let paths = conn.paths();
+            assert_eq!(paths.len(), 1, "paths: {paths:?}");
+            assert!(paths.iter().any(|p| p.id() == only_path && p.is_selected()));
+            let info = dialer.remote_info(remote).await.expect("remote info");
+            assert!(info.addrs().any(|a| a.addr() == &custom_addr));
+            session.roundtrip(b"still connected").await
+        };
+
+        // 1. Before the remote is managed: refused, and no revision is recorded.
+        let revoke_all = dialer.replace_custom_addrs(remote, 1, Default::default());
+        assert_eq!(revoke_all.await, Err(ReplaceError::Unsupported));
+        check_unchanged().await?;
+
+        // 2. Entering managed mode with the same addr keeps the path.
+        session.replace(1, [custom.clone()]).await?;
+        check_unchanged().await?;
+
+        // 3. Once managed: refused again, and revision 2 stays free for a valid snapshot.
+        let revoke_all = dialer.replace_custom_addrs(remote, 2, Default::default());
+        assert_eq!(revoke_all.await, Err(ReplaceError::Unsupported));
+        check_unchanged().await?;
+        session.replace(2, [custom.clone()]).await?;
+        check_unchanged().await?;
+        session.close().await
+    }
+
+    /// Replacing the custom addrs of one remote leaves another remote of the same
+    /// endpoint alone: its custom path stays selected, its candidate stays cached, its
+    /// connection keeps carrying data, and it can still be dialed again.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn replace_custom_addrs_leaves_other_remotes_alone() -> Result {
+        let network = test_transport::TestNetwork::new();
+        let dialer = bind_custom(&network, true).await?;
+        let b = CustomSession::connect_to(&network, dialer.clone(), true).await?;
+        let c = CustomSession::connect_to(&network, dialer.clone(), true).await?;
+        let b_addr = TransportAddr::Custom(b.custom.clone());
+        let c_addr = TransportAddr::Custom(c.custom.clone());
+        // C stays unmanaged: its custom addr comes from the appending API, and its IP
+        // path stays open as a fallback, so a leaked revocation would not be refused as
+        // the last path.
+        dialer
+            .add_remote_addrs(c.remote, [c_addr.clone()].into())
+            .await;
+        let c_path = c.selected_custom(&c.custom).await?;
+        let paths = c.conn.paths();
+        assert!(
+            paths.iter().any(|p| p.remote_addr().is_ip()),
+            "paths: {paths:?}"
+        );
+        let check_c = async || -> Result {
+            let paths = c.conn.paths();
+            assert!(
+                paths.iter().any(|p| p.id() == c_path && p.is_selected()),
+                "paths: {paths:?}"
+            );
+            let info = dialer.remote_info(c.remote).await.expect("remote info");
+            assert!(info.addrs().any(|a| a.addr() == &c_addr));
+            c.roundtrip(b"c still served").await
+        };
+
+        // 1. B enters managed mode with its custom addr, which opens and selects a path.
+        b.replace(1, [b.custom.clone()]).await?;
+        b.selected_custom(&b.custom).await?;
+        check_c().await?;
+
+        // 2. Clearing B's candidates only revokes B's custom path.
+        b.replace(2, []).await?;
+        let paths = b.conn.paths();
+        assert!(
+            !paths.iter().any(|p| p.remote_addr() == &b_addr),
+            "paths: {paths:?}"
+        );
+        check_c().await?;
+
+        // 3. B's redial ban does not cover C.
+        let accept = tokio::spawn({
+            let server = c.server.clone();
+            async move { n0_error::Ok(server.accept().await.expect("incoming").await?) }
+        });
+        let redial = EndpointAddr::from_parts(c.remote, [c_addr.clone()]);
+        let again = dialer.connect(redial, TEST_ALPN).await?;
+        let again_server = accept.await.anyerr()??;
+        check_c().await?;
+
+        again.close(0u32.into(), b"done");
+        again_server.closed().await;
+        b.close().await?;
+        c.close().await
+    }
+
+    /// A late `Established` of a revoked custom path can not stand in for a later grant
+    /// of the same addr, and the later grant opens and selects its own path.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn replace_custom_addrs_rejects_late_established() -> Result {
+        let session = CustomSession::connect(true).await?;
+        let CustomSession {
+            dialer,
+            conn,
+            remote,
+            custom,
+            ..
+        } = &session;
+        let (dialer, remote) = (dialer, *remote);
+
+        // 1. Grant the custom addr and hold back the `Established` of its first path.
+        let held = dialer.inner.test_hold_custom_established(remote).await;
+        session.replace(1, [custom.clone()]).await?;
+        let old_id = time::timeout(Duration::from_secs(5), held)
+            .await
+            .anyerr()?
+            .anyerr()?;
+
+        // 2. Revoke and grant the same addr again.
+        session.replace(2, []).await?;
+        session.replace(3, [custom.clone()]).await?;
+
+        // 3. The old event arrives late, while noq still knows the closing path.
+        let released = dialer
+            .inner
+            .test_release_custom_established(remote)
+            .await
+            .expect("held event");
+        assert_eq!(released.path_id, old_id);
+        assert!(released.known_to_noq, "event never reached the grant check");
+        assert!(!released.registered, "late event registered a revoked path");
+
+        // 4. The new grant opens and selects its own path.
+        let new_id = session.selected_custom(custom).await?;
+        assert_ne!(new_id, old_id);
+        assert!(!conn.paths().iter().any(|path| path.id() == old_id));
+        session.close().await
+    }
+
+    /// Revoking a custom addr whose path open waits in the retry queue cancels the retry.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn replace_custom_addrs_cancels_queued_retry() -> Result {
+        let session = CustomSession::connect(true).await?;
+        let (dialer, remote, custom) = (&session.dialer, session.remote, &session.custom);
+        let custom_addr = TransportAddr::Custom(custom.clone());
+
+        // 1. The first open fails for lack of CIDs and waits for the 333 ms retry.
+        dialer.inner.test_inject_cids_exhausted(remote, 1).await;
+        session.replace(1, [custom.clone()]).await?;
+        let queue = dialer.inner.test_open_queue(remote).await;
+        assert_eq!(queue.pending, std::slice::from_ref(&custom_addr));
+        assert!(queue.deadline.is_some());
+        assert!(queue.attempts.is_empty());
+
+        // 2. Revoking clears the queue and the timer.
+        session.replace(2, []).await?;
+        let queue = dialer.inner.test_open_queue(remote).await;
+        assert!(queue.pending.is_empty());
+        assert_eq!(queue.deadline, None);
+
+        // 3. Past the retry deadline nothing is dequeued and no path is opened.
+        time::sleep(Duration::from_millis(800)).await;
+        let queue = dialer.inner.test_open_queue(remote).await;
+        assert_eq!(queue.dequeued, 0);
+        assert!(queue.attempts.is_empty(), "opened {:?}", queue.attempts);
+        assert!(
+            !session
+                .conn
+                .paths()
+                .iter()
+                .any(|p| p.remote_addr().is_custom())
+        );
+        let info = dialer.remote_info(remote).await.expect("remote info");
+        assert!(!info.addrs().any(|a| a.addr() == &custom_addr));
+
+        // 4. Granting the addr again opens a working path.
+        session.replace(3, [custom.clone()]).await?;
+        session.selected_custom(custom).await?;
+        session.close().await
+    }
+
+    /// Revoking one of two queued custom addrs keeps the other's retry and its deadline.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn replace_custom_addrs_keeps_retained_retry() -> Result {
+        use crate::test_utils::test_transport::to_custom_addr;
+
+        let session = CustomSession::connect(true).await?;
+        let (dialer, remote, custom) = (&session.dialer, session.remote, &session.custom);
+        // A second candidate nobody listens on, only ever queued.
+        let revoked = to_custom_addr(SecretKey::generate().public());
+
+        // 1. Both opens fail for lack of CIDs and wait for the retry.
+        dialer.inner.test_inject_cids_exhausted(remote, 2).await;
+        session
+            .replace(1, [custom.clone(), revoked.clone()])
+            .await?;
+        let queue = dialer.inner.test_open_queue(remote).await;
+        assert_eq!(queue.pending.len(), 2);
+        let deadline = queue.deadline.expect("retry scheduled");
+
+        // 2. Revoking one keeps the other queued with the original deadline.
+        session.replace(2, [custom.clone()]).await?;
+        let queue = dialer.inner.test_open_queue(remote).await;
+        assert_eq!(queue.pending, [TransportAddr::Custom(custom.clone())]);
+        assert_eq!(queue.deadline, Some(deadline));
+
+        // 3. The retained addr is dequeued once and opens a working path; the revoked
+        //    one is never opened.
+        session.selected_custom(custom).await?;
+        let queue = dialer.inner.test_open_queue(remote).await;
+        assert_eq!(queue.dequeued, 1);
+        assert!(
+            !queue
+                .attempts
+                .iter()
+                .any(|(addr, _)| addr == &TransportAddr::Custom(revoked.clone())),
+            "opened {:?}",
+            queue.attempts
+        );
+        session.close().await
+    }
 
     #[tokio::test]
     #[traced_test]

@@ -77,7 +77,7 @@ use crate::{
     runtime::Runtime,
     socket::{
         concurrent_read_map::ReadOnlyMap,
-        remote_map::{MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
+        remote_map::{ManagedRemotes, MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
         transports::{HomeRelayWatch, HomeRelayWatcher},
     },
     tls::{
@@ -345,6 +345,8 @@ pub(crate) struct Socket {
     /// A missing entry means no actor is running for that remote. Spawning new
     /// `RemoteStateActor`s must go through the socket actor channel.
     remote_actors: ReadOnlyMap<EndpointId, mpsc::Sender<RemoteStateMessage>>,
+    /// Remotes whose custom addrs are managed through `replace_custom_addrs`.
+    managed_remotes: ManagedRemotes,
 
     // - Shutdown Management
     shutdown: ShutdownState,
@@ -991,6 +993,7 @@ impl EndpointInner {
 
         let sock = Arc::new(Socket {
             remote_actors: remote_map.senders(),
+            managed_remotes: remote_map.managed(),
             shutdown: shutdown_state,
             ipv6_reported,
             mapped_addrs: remote_map.mapped_addrs.clone(),
@@ -1311,6 +1314,89 @@ impl EndpointInner {
             .ok();
     }
 
+    /// Test hook: fails the next `count` custom path opens to `remote` with
+    /// `RemoteCidsExhausted`, so they enter the retry queue.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    pub(crate) async fn test_inject_cids_exhausted(&self, remote: EndpointId, count: usize) {
+        self.remote_actors
+            .get(&remote)
+            .expect("remote actor running")
+            .send(RemoteStateMessage::TestInjectCidsExhausted(count))
+            .await
+            .expect("remote actor alive");
+    }
+
+    /// Test hook: reports the path open retry queue of `remote`.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    pub(crate) async fn test_open_queue(&self, remote: EndpointId) -> remote_map::QueueSnapshot {
+        let (tx, rx) = oneshot::channel();
+        self.remote_actors
+            .get(&remote)
+            .expect("remote actor running")
+            .send(RemoteStateMessage::TestQueueSnapshot(tx))
+            .await
+            .expect("remote actor alive");
+        rx.await.expect("remote actor replies")
+    }
+
+    /// Test hook: holds back the next custom path `Established` event of `remote`.
+    ///
+    /// The returned receiver yields the path ID once the event is held.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    pub(crate) async fn test_hold_custom_established(
+        &self,
+        remote: EndpointId,
+    ) -> oneshot::Receiver<noq_proto::PathId> {
+        let (tx, rx) = oneshot::channel();
+        self.remote_actors
+            .get(&remote)
+            .expect("remote actor running")
+            .send(RemoteStateMessage::TestHoldEstablished(tx))
+            .await
+            .expect("remote actor alive");
+        rx
+    }
+
+    /// Test hook: processes the held `Established` event of `remote`.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    pub(crate) async fn test_release_custom_established(
+        &self,
+        remote: EndpointId,
+    ) -> Option<remote_map::HeldRelease> {
+        let (tx, rx) = oneshot::channel();
+        self.remote_actors
+            .get(&remote)
+            .expect("remote actor running")
+            .send(RemoteStateMessage::TestReleaseEstablished(tx))
+            .await
+            .expect("remote actor alive");
+        rx.await.expect("remote actor replies")
+    }
+
+    /// Returns `true` if the custom addrs of `remote` are managed, which forbids redialing it.
+    pub(crate) fn has_managed_custom_addrs(&self, remote: &EndpointId) -> bool {
+        self.managed_remotes.contains(remote)
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    pub(crate) async fn replace_custom_addrs(
+        &self,
+        remote: EndpointId,
+        revision: u64,
+        addrs: BTreeSet<iroh_base::CustomAddr>,
+    ) -> Result<(), crate::endpoint::ReplaceError> {
+        use crate::endpoint::ReplaceError;
+
+        let (tx, rx) = oneshot::channel();
+        self.actor_sender
+            .send(ActorMessage::ReplaceCustomAddrs(
+                remote, revision, addrs, tx,
+            ))
+            .await
+            .map_err(|_| ReplaceError::Closed)?;
+        rx.await.map_err(|_| ReplaceError::Closed)?
+    }
+
     #[cfg(all(test, with_crypto_provider))]
     async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
@@ -1410,6 +1496,14 @@ enum ActorMessage {
     ),
     /// Probes custom-transport addresses on existing connections to a remote.
     ProbeCustomAddrs(EndpointId, BTreeSet<TransportAddr>),
+    #[cfg(feature = "unstable-custom-transports")]
+    #[debug("ReplaceCustomAddrs(..)")]
+    ReplaceCustomAddrs(
+        EndpointId,
+        u64,
+        BTreeSet<iroh_base::CustomAddr>,
+        oneshot::Sender<Result<(), crate::endpoint::ReplaceError>>,
+    ),
     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
     DirectAddrRefresh,
     #[cfg(all(test, with_crypto_provider))]
@@ -1829,6 +1923,12 @@ impl Actor {
             }
             ActorMessage::ProbeCustomAddrs(remote, addrs) => {
                 self.remote_map.probe_custom_addrs(remote, addrs).await;
+            }
+            #[cfg(feature = "unstable-custom-transports")]
+            ActorMessage::ReplaceCustomAddrs(remote, revision, addrs, tx) => {
+                self.remote_map
+                    .replace_custom_addrs(remote, revision, addrs, tx)
+                    .await;
             }
             ActorMessage::DirectAddrRefresh => {
                 #[cfg(not(wasm_browser))]

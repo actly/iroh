@@ -30,7 +30,11 @@ pub use self::{
     path_watcher::{Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream},
     remote_info::{RemoteInfo, TransportAddrInfo, TransportAddrUsage},
 };
-use super::{MappedAddrs, Source};
+#[cfg(feature = "unstable-custom-transports")]
+use super::{ManagedCustom, check_revision};
+use super::{ManagedRemotes, MappedAddrs, Source};
+#[cfg(feature = "unstable-custom-transports")]
+use crate::endpoint::ReplaceError;
 use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
@@ -172,6 +176,73 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+
+    // Internal state - managed custom addrs
+    //
+    /// Remotes whose custom addrs are managed, shared with the `RemoteMap`.
+    #[cfg(feature = "unstable-custom-transports")]
+    managed: ManagedRemotes,
+    /// The custom addrs this remote may use, with the generation of their grant.
+    ///
+    /// `None` while the custom addrs of this remote are not managed.
+    custom_grants: Option<FxHashMap<transports::Addr, u64>>,
+    /// The last grant generation handed out.
+    #[cfg(feature = "unstable-custom-transports")]
+    grant_generation: u64,
+    /// The custom addr and grant generation each custom path was opened under.
+    ///
+    /// Recorded when noq assigns the [`PathId`], so a late event of a revoked path can
+    /// not pass as the path of a later grant of the same addr.
+    custom_paths: FxHashMap<(ConnId, PathId), (transports::Addr, u64)>,
+
+    /// Test hook holding back an `Established` event of a custom path.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    test_held: TestHeld,
+    /// Test hook for the queue of paths waiting for path resources.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    test_queue: TestQueue,
+}
+
+/// Test hook state, see [`RemoteStateMessage::TestInjectCidsExhausted`].
+#[cfg(all(test, feature = "unstable-custom-transports"))]
+#[derive(Debug, Default)]
+struct TestQueue {
+    /// Number of upcoming custom path opens to fail with `RemoteCidsExhausted`.
+    inject: usize,
+    /// Number of queued paths taken out of the queue by the retry timer.
+    dequeued: usize,
+    /// Number of real custom path opens, by remote addr.
+    attempts: FxHashMap<transports::Addr, usize>,
+}
+
+/// A snapshot of the path open retry queue.
+#[cfg(all(test, feature = "unstable-custom-transports"))]
+#[derive(Debug)]
+pub(crate) struct QueueSnapshot {
+    pub(crate) pending: Vec<TransportAddr>,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) dequeued: usize,
+    pub(crate) attempts: Vec<(TransportAddr, usize)>,
+}
+
+/// Test hook state, see [`RemoteStateMessage::TestHoldEstablished`].
+#[cfg(all(test, feature = "unstable-custom-transports"))]
+#[derive(Debug, Default)]
+struct TestHeld {
+    /// Notified with the path ID once the next custom `Established` event is held.
+    armed: Option<oneshot::Sender<PathId>>,
+    event: Option<(ConnId, NoqPathEvent)>,
+}
+
+/// The outcome of releasing a held `Established` event.
+#[cfg(all(test, feature = "unstable-custom-transports"))]
+#[derive(Debug)]
+pub(crate) struct HeldRelease {
+    pub(crate) path_id: PathId,
+    /// Whether noq still had the path, so the event reached the grant check.
+    pub(crate) known_to_noq: bool,
+    /// Whether the path got registered with the connection.
+    pub(crate) registered: bool,
 }
 
 impl RemoteStateActor {
@@ -183,7 +254,20 @@ impl RemoteStateActor {
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
+        managed: ManagedRemotes,
     ) -> Self {
+        // A restarted actor picks the restriction back up from the endpoint-wide table.
+        let mut grant_generation = 0;
+        let custom_grants = managed.get(&endpoint_id).map(|snapshot| {
+            snapshot
+                .addrs
+                .into_iter()
+                .map(|addr| {
+                    grant_generation += 1;
+                    (transports::Addr::Custom(addr), grant_generation)
+                })
+                .collect()
+        });
         Self {
             connections: FxHashMap::default(),
             state: State {
@@ -203,6 +287,16 @@ impl RemoteStateActor {
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
                 path_selector,
+                #[cfg(feature = "unstable-custom-transports")]
+                managed,
+                custom_grants,
+                #[cfg(feature = "unstable-custom-transports")]
+                grant_generation,
+                custom_paths: Default::default(),
+                #[cfg(all(test, feature = "unstable-custom-transports"))]
+                test_held: Default::default(),
+                #[cfg(all(test, feature = "unstable-custom-transports"))]
+                test_queue: Default::default(),
             },
         }
     }
@@ -306,6 +400,10 @@ impl RemoteStateActor {
                     self.state.scheduled_open_path = None;
                     let mut addrs = std::mem::take(&mut self.state.pending_open_paths);
                     while let Some(addr) = addrs.pop_front() {
+                        #[cfg(all(test, feature = "unstable-custom-transports"))]
+                        {
+                            self.state.test_queue.dequeued += 1;
+                        }
                         self.open_path_on_all_conns(&addr);
                     }
                 }
@@ -376,7 +474,10 @@ impl RemoteStateActor {
                 tx.send(info).ok();
             }
             RemoteStateMessage::ProbeCustomAddrs(addrs) => {
-                let addrs = to_transports_addr(self.state.endpoint_id, addrs).collect::<Vec<_>>();
+                // Appending can not widen a managed custom addr set.
+                let addrs = to_transports_addr(self.state.endpoint_id, addrs)
+                    .filter(|addr| self.state.custom_allowed(addr))
+                    .collect::<Vec<_>>();
                 self.state
                     .paths
                     .insert_multiple(addrs.iter().cloned(), Source::App);
@@ -389,7 +490,206 @@ impl RemoteStateActor {
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
             }
+            #[cfg(feature = "unstable-custom-transports")]
+            RemoteStateMessage::ReplaceCustomAddrs {
+                revision,
+                addrs,
+                tx,
+            } => {
+                tx.send(self.handle_msg_replace_custom_addrs(revision, addrs))
+                    .ok();
+            }
+            #[cfg(all(test, feature = "unstable-custom-transports"))]
+            RemoteStateMessage::TestInjectCidsExhausted(count) => {
+                self.state.test_queue.inject = count;
+            }
+            #[cfg(all(test, feature = "unstable-custom-transports"))]
+            RemoteStateMessage::TestQueueSnapshot(tx) => {
+                let queue = &self.state.test_queue;
+                tx.send(QueueSnapshot {
+                    pending: self
+                        .state
+                        .pending_open_paths
+                        .iter()
+                        .map(|tuple| tuple.remote().into())
+                        .collect(),
+                    deadline: self.state.scheduled_open_path,
+                    dequeued: queue.dequeued,
+                    attempts: queue
+                        .attempts
+                        .iter()
+                        .map(|(addr, n)| (addr.clone().into(), *n))
+                        .collect(),
+                })
+                .ok();
+            }
+            #[cfg(all(test, feature = "unstable-custom-transports"))]
+            RemoteStateMessage::TestHoldEstablished(tx) => {
+                self.state.test_held.armed = Some(tx);
+            }
+            #[cfg(all(test, feature = "unstable-custom-transports"))]
+            RemoteStateMessage::TestReleaseEstablished(tx) => {
+                let released = self.state.test_held.event.take().map(|(conn_id, event)| {
+                    let NoqPathEvent::Established { id, .. } = &event else {
+                        unreachable!("only Established events are held");
+                    };
+                    let path_id = *id;
+                    let known_to_noq = self
+                        .connections
+                        .get(&conn_id)
+                        .and_then(|state| state.handle.upgrade())
+                        .is_some_and(|conn| conn.path(path_id).is_some());
+                    self.handle_path_event(conn_id, Ok(event));
+                    let registered = self
+                        .connections
+                        .get(&conn_id)
+                        .is_some_and(|state| state.paths.contains_key(&path_id));
+                    HeldRelease {
+                        path_id,
+                        known_to_noq,
+                        registered,
+                    }
+                });
+                tx.send(released).ok();
+            }
         }
+    }
+
+    /// Handles [`RemoteStateMessage::ReplaceCustomAddrs`].
+    ///
+    /// Supports a single client connection. All checks happen before the first change,
+    /// so an error other than [`ReplaceError::PathCloseFailed`] leaves the state untouched.
+    #[cfg(feature = "unstable-custom-transports")]
+    fn handle_msg_replace_custom_addrs(
+        &mut self,
+        revision: u64,
+        addrs: BTreeSet<iroh_base::CustomAddr>,
+    ) -> Result<(), ReplaceError> {
+        let applied = self.state.managed.get(&self.state.endpoint_id);
+        if check_revision(applied.as_ref(), revision, &addrs)? {
+            return Ok(());
+        }
+
+        let mut conns = self
+            .connections
+            .iter()
+            .filter_map(|(id, state)| state.handle.upgrade().map(|conn| (*id, conn)));
+        let Some((conn_id, conn)) = conns.next() else {
+            return Err(ReplaceError::NoConnection);
+        };
+        if conns.next().is_some() || !conn.side().is_client() {
+            return Err(ReplaceError::Unsupported);
+        }
+
+        let next: rustc_hash::FxHashSet<transports::Addr> = addrs
+            .iter()
+            .map(|addr| transports::Addr::Custom(addr.clone()))
+            .collect();
+        let revoked_addr = |addr: &transports::Addr| addr.is_custom() && !next.contains(addr);
+
+        // Paths losing their grant: established ones and those noq is still validating.
+        let conn_state = &self.connections[&conn_id];
+        let revoked: BTreeSet<PathId> = conn_state
+            .paths
+            .iter()
+            .filter(|(_, tuple)| revoked_addr(&tuple.remote()))
+            .map(|(id, _)| *id)
+            .chain(
+                self.state
+                    .custom_paths
+                    .iter()
+                    .filter(|((cid, _), (addr, _))| *cid == conn_id && revoked_addr(addr))
+                    .map(|((_, id), _)| *id),
+            )
+            .collect();
+        // Removing the current paths is only supported while another path stays open.
+        if !revoked.is_empty() && conn_state.paths.keys().all(|id| revoked.contains(id)) {
+            return Err(ReplaceError::Unsupported);
+        }
+
+        // Grants. Entering managed mode adopts the paths of addrs the snapshot keeps.
+        let entering = self.state.custom_grants.is_none();
+        let mut grants = self.state.custom_grants.take().unwrap_or_default();
+        grants.retain(|addr, _| next.contains(addr));
+        let added: Vec<transports::Addr> = next
+            .iter()
+            .filter(|addr| !grants.contains_key(*addr))
+            .cloned()
+            .collect();
+        for addr in &added {
+            self.state.grant_generation += 1;
+            grants.insert(addr.clone(), self.state.grant_generation);
+        }
+        if entering {
+            for (cid, state) in &self.connections {
+                for (id, tuple) in &state.paths {
+                    if tuple.remote().is_custom() {
+                        self.state
+                            .custom_paths
+                            .insert((*cid, *id), (tuple.remote(), 0));
+                    }
+                }
+            }
+            for (addr, generation) in self.state.custom_paths.values_mut() {
+                if let Some(granted) = grants.get(addr) {
+                    *generation = *granted;
+                }
+            }
+        }
+        self.state.custom_grants = Some(grants);
+
+        // Candidates and queued retries of revoked addrs.
+        self.state.paths.retain(|addr| !revoked_addr(addr));
+        self.state
+            .pending_open_paths
+            .retain(|tuple| !revoked_addr(&tuple.remote()));
+        if self.state.pending_open_paths.is_empty() {
+            self.state.scheduled_open_path = None;
+        }
+
+        // Switch to a remaining path before closing the revoked ones.
+        let conn_state = self.connections.get_mut(&conn_id).expect("checked above");
+        for id in &revoked {
+            conn_state.remove_path(id, &conn);
+        }
+        if self
+            .state
+            .selected_path
+            .as_ref()
+            .is_some_and(|selected| revoked_addr(&selected.remote()))
+        {
+            self.state.selected_path = None;
+            self.select_path();
+        }
+        let mut close_failed = false;
+        for id in revoked {
+            let Some(path) = conn.path(id) else {
+                continue;
+            };
+            match path.close() {
+                Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {}
+                Err(err) => {
+                    warn!(%id, ?err, "failed to close revoked custom path");
+                    close_failed = true;
+                }
+            }
+        }
+
+        self.state
+            .paths
+            .insert_multiple(added.iter().cloned(), Source::App);
+        for addr in added {
+            self.open_path_on_all_conns(&transports::FourTuple::from_remote(addr));
+        }
+
+        if close_failed {
+            // The revocation stays in effect, the revision is left for a retry.
+            return Err(ReplaceError::PathCloseFailed);
+        }
+        self.state
+            .managed
+            .set(self.state.endpoint_id, ManagedCustom { revision, addrs });
+        Ok(())
     }
 
     /// Handles [`RemoteStateMessage::AddConnection`].
@@ -492,6 +792,9 @@ impl RemoteStateActor {
             reason=?closed.reason,
         );
 
+        self.state
+            .custom_paths
+            .retain(|(cid, _), _| *cid != conn_id);
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
             conn_state.path_state.close(closed);
@@ -603,6 +906,33 @@ impl RemoteStateActor {
                     trace!("path open event for unknown path");
                     return;
                 };
+                let tuple = path
+                    .network_path()
+                    .ok()
+                    .and_then(|p| self.state.mapped_addrs.to_transport_tuple(&p));
+                #[cfg(all(test, feature = "unstable-custom-transports"))]
+                if tuple.as_ref().is_some_and(|t| t.remote().is_custom())
+                    && let Some(tx) = self.state.test_held.armed.take()
+                {
+                    tx.send(path_id).ok();
+                    self.state.test_held.event = Some((conn_id, event));
+                    return;
+                }
+                if let Some(tuple) = tuple
+                    && !self
+                        .state
+                        .custom_path_granted(conn_id, path_id, &tuple.remote())
+                {
+                    // Opened under a revoked grant: never register or select it.
+                    debug!(%path_id, %tuple, "closing custom path without a valid grant");
+                    match path.close() {
+                        Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {}
+                        Err(err) => {
+                            warn!(%path_id, ?err, "failed to close custom path without a grant")
+                        }
+                    }
+                    return;
+                }
 
                 self.state
                     .register_and_configure_path(conn_id, conn_state, &path);
@@ -619,9 +949,10 @@ impl RemoteStateActor {
                 // paths are tracked by remote address only (we ignore the local
                 // IP). Therefore, we mark a remote addr as abandoned in the remote-global
                 // state only once no connections have any path to that remote addr.
-                if !conn_state
-                    .paths
+                if !self
+                    .connections
                     .values()
+                    .flat_map(|state| state.paths.values())
                     .any(|tuple| tuple.remote() == network_path.remote())
                 {
                     self.state.paths.abandoned_path(&network_path.remote());
@@ -641,6 +972,7 @@ impl RemoteStateActor {
                 self.select_path();
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
+                self.state.custom_paths.remove(&(conn_id, id));
                 trace!(%id, ?path_stats, "path discarded");
             }
             NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {
@@ -883,8 +1215,10 @@ impl State {
         addrs: BTreeSet<TransportAddr>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
-        let addrs = to_transports_addr(self.endpoint_id, addrs);
-        self.paths.insert_multiple(addrs, Source::App);
+        let addrs = to_transports_addr(self.endpoint_id, addrs)
+            .filter(|addr| self.custom_allowed(addr))
+            .collect::<Vec<_>>();
+        self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
@@ -943,8 +1277,10 @@ impl State {
                         name: item.provenance().to_string(),
                     };
                     let addrs =
-                        to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs);
-                    self.paths.insert_multiple(addrs, source);
+                        to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs)
+                            .filter(|addr| self.custom_allowed(addr))
+                            .collect::<Vec<_>>();
+                    self.paths.insert_multiple(addrs.into_iter(), source);
                 }
             }
         }
@@ -1075,13 +1411,39 @@ impl State {
         if conn_state.paths.values().any(|a| a == open_4tuple) {
             return;
         }
+        if !self.custom_allowed(&open_4tuple.remote()) {
+            trace!(?open_4tuple, "not opening custom path without a grant");
+            return;
+        }
 
         let mapped_4tuple = self.mapped_addrs.to_mapped_tuple(open_4tuple);
         let path_status = self.path_status_for_addr(open_4tuple);
 
+        #[cfg(all(test, feature = "unstable-custom-transports"))]
+        if open_4tuple.remote().is_custom() {
+            if self.test_queue.inject > 0 {
+                // Fail like noq does when the remote has not issued enough CIDs.
+                self.test_queue.inject -= 1;
+                self.schedule_open_path(open_4tuple);
+                return;
+            }
+            *self
+                .test_queue
+                .attempts
+                .entry(open_4tuple.remote())
+                .or_default() += 1;
+        }
         let fut = conn.open_path_ensure(mapped_4tuple, path_status);
         match fut.path_id() {
             Some(path_id) => {
+                let remote = open_4tuple.remote();
+                if remote.is_custom() {
+                    // Keep the first record, noq may hand back a path it is still validating.
+                    let generation = self.grant_of(&remote).unwrap_or(0);
+                    self.custom_paths
+                        .entry((conn_id, path_id))
+                        .or_insert_with(|| (remote, generation));
+                }
                 trace!(%conn_id, %path_id, ?path_status, "opening new path");
             }
             None => {
@@ -1089,20 +1451,51 @@ impl State {
                 match ret {
                     Some(Err(PathError::RemoteCidsExhausted))
                     | Some(Err(PathError::MaxPathIdReached)) => {
-                        self.scheduled_open_path =
-                            Some(Instant::now() + Duration::from_millis(333));
-                        // The number of distinct candidate 4-tuples for a remote is
-                        // small (single digits), so `contains` is a short linear scan
-                        // and bounds the queue to that set.
-                        if !self.pending_open_paths.contains(open_4tuple) {
-                            self.pending_open_paths.push_back(open_4tuple.clone());
-                        }
+                        self.schedule_open_path(open_4tuple);
                         trace!(?open_4tuple, ?ret, "scheduling open_path");
                     }
                     _ => warn!(?ret, "Opening path failed"),
                 }
             }
         }
+    }
+
+    /// Queues `open_4tuple` to be opened again once more path resources are available.
+    fn schedule_open_path(&mut self, open_4tuple: &transports::FourTuple) {
+        self.scheduled_open_path = Some(Instant::now() + Duration::from_millis(333));
+        // The number of distinct candidate 4-tuples for a remote is
+        // small (single digits), so `contains` is a short linear scan
+        // and bounds the queue to that set.
+        if !self.pending_open_paths.contains(open_4tuple) {
+            self.pending_open_paths.push_back(open_4tuple.clone());
+        }
+    }
+
+    /// Returns the generation of the grant for `addr` if custom addrs are managed.
+    fn grant_of(&self, addr: &transports::Addr) -> Option<u64> {
+        self.custom_grants.as_ref()?.get(addr).copied()
+    }
+
+    /// Returns `false` for a custom addr outside the managed set; `true` otherwise.
+    fn custom_allowed(&self, addr: &transports::Addr) -> bool {
+        self.custom_grants.is_none() || !addr.is_custom() || self.grant_of(addr).is_some()
+    }
+
+    /// Returns `false` for a custom path not opened under the current grant of its addr.
+    fn custom_path_granted(
+        &self,
+        conn_id: ConnId,
+        path_id: PathId,
+        remote: &transports::Addr,
+    ) -> bool {
+        if self.custom_grants.is_none() || !remote.is_custom() {
+            return true;
+        }
+        self.custom_paths
+            .get(&(conn_id, path_id))
+            .is_some_and(|(addr, generation)| {
+                addr == remote && self.grant_of(addr) == Some(*generation)
+            })
     }
 
     /// Returns the [`PathStatus`] for `addr`.
@@ -1238,6 +1631,26 @@ pub(crate) enum RemoteStateMessage {
     ProbeCustomAddrs(BTreeSet<TransportAddr>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
+    /// Replaces the full set of custom addrs this remote may use.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[debug("ReplaceCustomAddrs({revision}, ..)")]
+    ReplaceCustomAddrs {
+        revision: u64,
+        addrs: BTreeSet<iroh_base::CustomAddr>,
+        tx: oneshot::Sender<Result<(), ReplaceError>>,
+    },
+    /// Test hook: fail the next `count` custom path opens with `RemoteCidsExhausted`.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    TestInjectCidsExhausted(usize),
+    /// Test hook: report the path open retry queue.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    TestQueueSnapshot(oneshot::Sender<QueueSnapshot>),
+    /// Test hook: hold back the next `Established` event of a custom path.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    TestHoldEstablished(oneshot::Sender<PathId>),
+    /// Test hook: process the held event now.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    TestReleaseEstablished(oneshot::Sender<Option<HeldRelease>>),
 }
 
 /// Information about a holepunch attempt.
