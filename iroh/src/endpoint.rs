@@ -1754,6 +1754,14 @@ impl Endpoint {
         self.inner.network_change().await;
     }
 
+    /// Runs the major network change handling even if no interface changed.
+    ///
+    /// For tests only.
+    #[cfg(feature = "test-utils")]
+    pub async fn force_network_change(&self) {
+        self.inner.force_network_change(true).await;
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.

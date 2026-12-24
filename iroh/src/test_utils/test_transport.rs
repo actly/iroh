@@ -503,6 +503,39 @@ mod tests {
         Ok(())
     }
 
+    /// A network change must not abandon a custom path, the transport handles its own underlay.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_custom_path_survives_network_changes() -> Result<()> {
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let ep1 = endpoint_builder(s1, t1, EndpointConfig::default())
+            .bind()
+            .await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, EndpointConfig::default())
+            .bind()
+            .await?;
+        let router = Router::builder(ep2).accept(ECHO_ALPN, Echo).spawn();
+        let conn = ep1
+            .connect(custom_only_addr(s2.public()), ECHO_ALPN)
+            .await?;
+        let ids = || conn.paths().iter().map(|p| p.id()).collect::<Vec<_>>();
+        let before = ids();
+        for _ in 0..3 {
+            ep1.inner()?.force_network_change(true).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(ids(), before, "custom path was replaced");
+        assert!(is_custom_selected(&conn));
+        verify_echo(&conn, b"still here").await?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
     /// Test that custom transports can surface a local address per incoming packet.
     #[tokio::test]
     #[traced_test]

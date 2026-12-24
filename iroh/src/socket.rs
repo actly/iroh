@@ -1311,8 +1311,8 @@ impl EndpointInner {
             .ok();
     }
 
-    #[cfg(all(test, with_crypto_provider))]
-    async fn force_network_change(&self, is_major: bool) {
+    #[cfg(any(all(test, with_crypto_provider), feature = "test-utils"))]
+    pub(crate) async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
             .send(ActorMessage::ForceNetworkChange(is_major))
             .await
@@ -1412,7 +1412,7 @@ enum ActorMessage {
     ProbeCustomAddrs(EndpointId, BTreeSet<TransportAddr>),
     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
     DirectAddrRefresh,
-    #[cfg(all(test, with_crypto_provider))]
+    #[cfg(any(all(test, with_crypto_provider), feature = "test-utils"))]
     ForceNetworkChange(bool),
 }
 
@@ -1753,8 +1753,10 @@ impl Actor {
                         }
                     }
                     MultipathMappedAddr::Custom(_) => {
-                        // Assume it is unrecoverable for now
-                        false
+                        // Custom addresses are logical, like relay addresses. The transport
+                        // re-establishes its own underlay, so keep the path. Abandoning it
+                        // while the underlay is down can stall streams for good.
+                        true
                     }
                 }
             }
@@ -1837,7 +1839,7 @@ impl Actor {
                     self.update_direct_addresses(report.as_ref());
                 }
             }
-            #[cfg(all(test, with_crypto_provider))]
+            #[cfg(any(all(test, with_crypto_provider), feature = "test-utils"))]
             ActorMessage::ForceNetworkChange(is_major) => {
                 self.handle_network_change(is_major);
             }
