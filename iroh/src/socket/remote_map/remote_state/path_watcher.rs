@@ -494,6 +494,20 @@ impl<'conn> Path<'conn> {
     pub fn rtt(&self) -> Duration {
         self.stats().rtt
     }
+
+    /// Sends a PING on this path, prompting the remote to acknowledge it.
+    ///
+    /// Returns `false` if the path is already closed.
+    pub fn ping(&self) -> bool {
+        self.data.upgrade(self.conn).ping().is_ok()
+    }
+
+    /// Closes this path. The connection continues on its other paths.
+    ///
+    /// Returns `false` if the path is already closed, or if it is the last open path.
+    pub fn close(&self) -> bool {
+        self.data.upgrade(self.conn).close().is_ok()
+    }
 }
 
 /// A stream of [`PathList`] snapshots for a connection.
